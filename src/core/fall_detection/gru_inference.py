@@ -103,7 +103,10 @@ class GRUInference:
             prediction_started = time.monotonic()
             probability = float(np.asarray(self.model.predict(tensor, verbose=0)).reshape(-1)[0])
             inference_seconds = time.monotonic() - prediction_started
-        supported = transition.update(raw, now, tensor is not None,
+        # Transition evidence uses valid raw pose observations and must not wait
+        # for the GRU's 60-frame model window. The GRU prediction remains gated
+        # by tensor availability above; verification still requires probability.
+        supported = transition.update(raw, now, raw["person_detected"] == 1,
                                       max_gap_seconds=self.verifier.config.max_observation_gap_seconds)
         limits = self.verifier.config.motion_limits()
         quiet = all(np.isfinite(raw[name]) and abs(raw[name]) <= limit for name, limit in limits.items())

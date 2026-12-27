@@ -7,6 +7,9 @@ import math
 import time
 
 
+MIN_CORE_KEYPOINT_CONFIDENCE = 0.05
+
+
 def pose_quality(person, frame_shape, keypoint_confidence=None):
     """Reject unusable live torso geometry without changing trained features.
 
@@ -35,6 +38,9 @@ def pose_quality(person, frame_shape, keypoint_confidence=None):
             quality["reason"] = "unobserved_core_keypoints"
             return quality
         quality["minimum_core_confidence"] = float(confidence.min())
+        if quality["minimum_core_confidence"] < MIN_CORE_KEYPOINT_CONFIDENCE:
+            quality["reason"] = "low_core_keypoint_confidence"
+            return quality
     # Zero coordinates can also be YOLO's missing-joint sentinel. A coordinate
     # pinned to either edge is not trustworthy evidence of downward movement.
     if np.any(core <= 0) or np.any(core[:, 0] >= width - 1) or np.any(core[:, 1] >= height - 1):

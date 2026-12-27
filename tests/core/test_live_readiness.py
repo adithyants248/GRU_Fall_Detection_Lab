@@ -88,7 +88,16 @@ def test_absent_joint_confidence_rejects_unknown_torso(scores):
     assert not q['valid'] and q['reason'] == 'unobserved_core_keypoints'
 
 
-def test_confidence_is_reported_without_new_confidence_threshold():
+def test_confidence_floor_rejects_extremely_weak_core_keypoints():
+    scores = np.full(17, .8)
+    scores[[5, 6, 11, 12]] = .024
+    q = pose_quality(dict(keypoints=pose(), bbox=(0, 0, 60, 120)), (480, 640, 3), scores)
+    assert not q['valid']
+    assert q['reason'] == 'low_core_keypoint_confidence'
+    assert q['minimum_core_confidence'] == .024
+
+
+def test_confidence_above_floor_is_accepted():
     q = pose_quality(dict(keypoints=pose(), bbox=(0, 0, 60, 120)), (480, 640, 3), np.full(17, .1))
     assert q['valid'] and q['minimum_core_confidence'] == .1
 
