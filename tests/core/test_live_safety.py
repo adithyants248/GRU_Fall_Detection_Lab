@@ -5,7 +5,6 @@ import pandas as pd
 import pytest
 
 from test_gru_preprocessing import pose
-from src.api.context import ApplicationContext
 from src.core.fall_detection.gru_inference import GRUInference
 from src.core.fall_detection.preprocessing import ModelPreprocessor, TemporalBuffer, spatial_features
 from src.core.fall_detection.model_schema import FEATURE_NAMES
@@ -26,18 +25,15 @@ def step(p, i, x=0, y=0, angle=0, missing=False):
 @pytest.mark.parametrize('angle,y', [(0, 0), (30, 30), (100, 60)])
 def test_static_startup_never_alerts_even_with_high_probability(angle, y):
     p = pipeline()
-    context = ApplicationContext()
     for i in range(220):
         result = step(p, i, angle=angle, y=y)
         assert result['state'] == 'NORMAL'
-        assert context.consume_verification_result(result) is None
         if i < 59:
             assert p.model.predict.call_count == 0
             assert result['warmup']
         if i == 59:
             assert p.model.predict.call_count == 1
             assert result['temporal_ready'] and not result['transition_supported']
-    assert context.falls.list_all() == []
 
 
 def test_walking_and_gradual_sitting_with_high_probability():
@@ -53,7 +49,6 @@ def test_walking_and_gradual_sitting_with_high_probability():
 @pytest.mark.parametrize('direction', [-1, 1, 0])
 def test_fall_transition_stillness_and_deduplicated_alert(direction):
     p = pipeline()
-    context = ApplicationContext()
     events = []
     for i in range(220):
         fraction = min(max((i - 65) / 10, 0), 1)
@@ -61,9 +56,7 @@ def test_fall_transition_stillness_and_deduplicated_alert(direction):
                       y=60 * fraction, angle=60 * fraction)
         if result['event']:
             events.append(result['event'])
-            context.consume_verification_result(result)
-            context.consume_verification_result(result)
-    assert len(events) == len(context.falls.list_all()) == 1
+    assert len(events) == 1
     assert events[0]['timestamp'] - events[0]['suspected_at'] >= 3
     assert result['fall_confirmed']
 

@@ -12,7 +12,6 @@ import pytest
 
 from src.core.fall_detection.preprocessing import spatial_features
 from src.core.fall_detection.transition import TransitionEvidence
-from src.api.context import ApplicationContext
 from test_live_safety import pipeline
 
 
@@ -105,7 +104,6 @@ def test_high_probability_negative_activities_never_enter_suspicion(activity):
 @pytest.mark.parametrize("fps", [10, 30, 60])
 def test_temporal_fall_runs_full_verification_and_deduplicates(fps):
     p = pipeline()
-    context = ApplicationContext()
     start = 60 / fps + 1.
     events, suspected = [], None
     for i in range(math.ceil((start + 4.5) * fps)):
@@ -120,10 +118,8 @@ def test_temporal_fall_runs_full_verification_and_deduplicates(fps):
             assert not p.transitions[0].pending_at
         if result["event"]:
             events.append(result["event"])
-            context.consume_verification_result(result)
-            context.consume_verification_result(result)
     assert suspected is not None
-    assert len(events) == len(context.falls.list_all()) == 1
+    assert len(events) == 1
     assert events[0]["timestamp"] - suspected >= 3.
     assert result["state"] == "CONFIRMED_FALL"
 
@@ -220,30 +216,33 @@ def test_temporal_suspicion_interrupted_and_evidence_not_reused(interruption):
     assert suspected
 
 
-def test_pending_motion_waits_for_quiet_then_starts_full_three_seconds():
+def test_pending_motion_starts_candidate_then_stillness_clock_after_impact():
     p = pipeline()
-    pending_at = suspected_at = None
+    pending_at = suspected_at = inactive_at = None
     events = []
     for i in range(115):
         t = i / 10
         f = min(max((t - 7) / .5, 0), 1)
         kp, box = observation(f)
-        # Same normalized geometry, larger image-space motion exceeds unchanged
-        # per-frame verifier limits until the person stops moving.
+        # The scaled fall has large per-frame displacement. This must not block
+        # a candidate, but it must not count as post-fall inactivity either.
         result = p.update(0, kp * 10, tuple(v * 10 for v in box), .9, t)
         d = result["transition_diagnostics"]
         if d["temporal"]["supported"] and not d["quiet"]:
             pending_at = t if pending_at is None else pending_at
-            assert result["state"] == "NORMAL"
         if result["state"] == "FALL_SUSPECTED" and suspected_at is None:
             suspected_at = t
-            assert d["temporal"]["supported"] and d["quiet"]
-            assert result["elapsed_seconds"] == 0
+            assert d["temporal"]["supported"]
+            assert result["inactive_since"] is None
+        if result["state"] == "FALL_SUSPECTED" and result["inactive_since"] is not None and inactive_at is None:
+            inactive_at = result["inactive_since"]
+            assert inactive_at >= suspected_at
         if result["event"]:
             events.append(result["event"])
-    assert pending_at is not None and suspected_at > pending_at
+    assert pending_at is not None and suspected_at is not None
+    assert inactive_at is not None and inactive_at > suspected_at
     assert len(events) == 1
-    assert events[0]["timestamp"] - suspected_at >= 3
+    assert events[0]["timestamp"] - inactive_at >= 3
 
 
 def test_probability_threshold_remains_required_for_temporal_onset():

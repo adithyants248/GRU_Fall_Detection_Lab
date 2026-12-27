@@ -124,12 +124,41 @@ class PostFallTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verifier.update_vector(1, 0.3, [0] * 19, 0.2)
 
-    def test_saved_threshold_is_used_and_cannot_change(self):
+    def test_saved_threshold_is_loaded_and_can_be_overridden(self):
         path = ArtifactPaths().threshold
-        PostFallVerifier(threshold_path=path)
+        verifier = PostFallVerifier(threshold_path=path)
+        self.assertEqual(verifier.threshold, 0.30)
         with patch.object(Path, "read_text", return_value="0.5"):
-            with self.assertRaises(ValueError):
-                PostFallVerifier(threshold_path=path)
+            configured = PostFallVerifier(threshold_path=path)
+        self.assertEqual(configured.threshold, 0.5)
+
+    def test_moving_fall_transition_settles_before_stillness_timer(self):
+        verifier = PostFallVerifier()
+        moving = still(body_center_movement=80, hip_vertical_velocity=40)
+        result = verifier.update(1, 0.9, moving, 0)
+        self.assertEqual(result["state"], "FALL_SUSPECTED")
+        self.assertIsNone(result["inactive_since"])
+        for i in range(1, 6):
+            result = verifier.update(1, 0.9, moving, i / 10)
+            self.assertEqual(result["state"], "FALL_SUSPECTED")
+            self.assertEqual(result["reason"], "fall_transition_in_progress")
+        quiet = still()
+        result = verifier.update(1, 0.1, quiet, 0.6)
+        self.assertEqual(result["inactive_since"], 0.6)
+        for i in range(7, 38):
+            result = verifier.update(1, 0.1, quiet, i / 10)
+        self.assertTrue(result["fall_confirmed"])
+
+    def test_continuous_motion_beyond_settle_window_cancels_candidate(self):
+        verifier = PostFallVerifier()
+        moving = still(body_center_movement=80)
+        verifier.update(1, 0.9, moving, 0)
+        # Keep observations within the configured 0.5s gap limit while
+        # checking that motion lasting beyond the 2s settling budget cancels.
+        for i in range(1, 22):
+            result = verifier.update(1, 0.9, moving, i / 10)
+        self.assertEqual(result["state"], "NORMAL")
+        self.assertEqual(result["reason"], "transition_did_not_settle")
 
     def test_config_validation(self):
         with self.assertRaises(ValueError):

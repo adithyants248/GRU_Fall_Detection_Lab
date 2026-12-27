@@ -1,4 +1,4 @@
-"""Canonical contract recovered from Colab cells 4 and 6."""
+"""Canonical GRU input contract."""
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,7 +18,6 @@ ROOT = Path(__file__).resolve().parents[3]
 
 @dataclass(frozen=True)
 class ArtifactPaths:
-    # Original artifacts remain read-only; generated artifacts have one location.
     model: Path = ROOT / "artifacts/ur_gru_fall_detector.keras"
     scaler: Path = ROOT / "artifacts/scaler.pkl"
     medians: Path = ROOT / "models/fall_detection/train_medians.pkl"
