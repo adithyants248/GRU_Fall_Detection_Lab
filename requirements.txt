@@ -1,0 +1,12 @@
+# Runtime versions matching the exported model/scaler artifacts
+# Recommended Python: 3.12
+numpy==2.5.3
+pandas==3.0.5
+scikit-learn==1.6.1
+joblib==1.6.0
+keras==3.13.2
+torch==2.14.0
+h5py==3.16.0
+opencv-python==5.0.0.93
+ultralytics==8.4.142
+pytest==9.1.1
