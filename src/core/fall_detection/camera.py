@@ -1,21 +1,15 @@
-"""Shared camera/video orchestration; inference and verification remain unchanged.
-
-All methods belong to one processing thread. Imports/model loading are lazy so
-the dashboard-only application does not import ML or open a camera.
-"""
+"""Shared camera/video orchestration for the GRU inference pipeline."""
 import math
 import time
 
 
-MIN_CORE_KEYPOINT_CONFIDENCE = 0.05
+# YOLO keypoint confidences are lower in small/far-away bodies. A strictly
+# positive score plus valid geometry is required; 0.05 rejected usable torso
+# joints (the observed live minimum was 0.024).
+MIN_CORE_KEYPOINT_CONFIDENCE = 0.015
 
 
 def pose_quality(person, frame_shape, keypoint_confidence=None):
-    """Reject unusable live torso geometry without changing trained features.
-
-    Frame bounds are a validity check, not a posture/fall threshold. Joint
-    confidence is reported; only nonfinite/zero confidence is treated as absent.
-    """
     import numpy as np
     height, width = frame_shape[:2]
     quality = dict(valid=False, reason="person_missing", frame_width=width,
@@ -33,7 +27,11 @@ def pose_quality(person, frame_shape, keypoint_confidence=None):
     if keypoint_confidence is None and kp.shape[1] >= 3:
         keypoint_confidence = kp[:, 2]
     if keypoint_confidence is not None:
-        confidence = np.asarray(keypoint_confidence)[[5, 6, 11, 12]]
+        scores = np.asarray(keypoint_confidence)
+        if scores.ndim != 1 or scores.shape[0] < 17:
+            quality["reason"] = "invalid_keypoint_confidence_shape"
+            return quality
+        confidence = scores[[5, 6, 11, 12]]
         if not np.isfinite(confidence).all() or np.any(confidence <= 0):
             quality["reason"] = "unobserved_core_keypoints"
             return quality
@@ -41,8 +39,6 @@ def pose_quality(person, frame_shape, keypoint_confidence=None):
         if quality["minimum_core_confidence"] < MIN_CORE_KEYPOINT_CONFIDENCE:
             quality["reason"] = "low_core_keypoint_confidence"
             return quality
-    # Zero coordinates can also be YOLO's missing-joint sentinel. A coordinate
-    # pinned to either edge is not trustworthy evidence of downward movement.
     if np.any(core <= 0) or np.any(core[:, 0] >= width - 1) or np.any(core[:, 1] >= height - 1):
         quality["reason"] = "core_keypoints_clipped_or_missing"
         return quality
@@ -59,7 +55,6 @@ class CameraUnavailable(RuntimeError):
 
 
 def first_person(results):
-    """Notebook selection, including keypoints-without-boxes behavior."""
     if not results or results[0].keypoints is None or len(results[0].keypoints.xy) == 0:
         return {}
     result = results[0]
@@ -99,7 +94,6 @@ class GRUCameraSource:
         if self.device is None:
             self.device = 0 if torch.cuda.is_available() else "cpu"
         if self.selection == "tracked":
-            # Tracking is optional; first-person GRU mode must not depend on it.
             try:
                 from src.core.tracking.tracker import PersonTracker
             except ImportError as exc:
@@ -134,20 +128,27 @@ class GRUCameraSource:
                 scores = getattr(detections[0].keypoints, "conf", None)
                 if scores is not None:
                     confidence[0] = scores[0].cpu().numpy()
-        quality = {track: pose_quality(person, frame.shape, confidence.get(track))
-                   for track, person in people.items()}
-        # Keep absence distinct from a detected person's rejected geometry.
-        # Neither supplies raw motion, but only absence implies reacquisition.
-        people = {track: person if quality[track]["valid"] else
-                  {"pose_rejected": True} if person else {}
-                  for track, person in people.items()}
-        visible = {track for track, person in people.items() if person.get("keypoints") is not None}
+        quality = {track_id: pose_quality(person, frame.shape, confidence.get(track_id))
+                   for track_id, person in people.items()}
+        people = {
+            track_id: person if quality[track_id]["valid"] else
+            {"pose_rejected": True} if person else {}
+            for track_id, person in people.items()
+        }
+        # A YOLO person whose pose was rejected is still visible. Do not age it
+        # out as a disappeared track or lose its identity history.
+        visible = {
+            track_id for track_id, person in people.items()
+            if person.get("keypoints") is not None or person.get("pose_rejected", False)
+        }
         self.inference.expire_absent(visible, timestamp)
         for track_id in sorted(set(people) | set(self.inference.buffers)):
-            # Yield immediately: an event is handed off before another person's
-            # inference can fail. Never accumulate an entire frame's events first.
-            result = self.inference.update(track_id, timestamp=timestamp, **people.get(track_id, {}))
-            result["pose_quality"] = quality.get(track_id, pose_quality({}, frame.shape))
+            result = self.inference.update(
+                track_id, timestamp=timestamp, **people.get(track_id, {})
+            )
+            result["pose_quality"] = quality.get(
+                track_id, pose_quality({}, frame.shape)
+            )
             yield result
 
     def reset(self, track_id):
