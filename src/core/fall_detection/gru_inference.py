@@ -105,8 +105,11 @@ class GRUInference:
             if not math.isfinite(probability) or not 0 <= probability <= 1:
                 raise ValueError("GRU returned a non-finite or out-of-range probability.")
 
+        # Do not collect transition evidence during the 60-frame GRU warmup.
+        # Otherwise a posture change during startup can be reused as a fresh fall
+        # candidate as soon as the first model probability becomes available.
         supported = transition.update(
-            raw, now, raw["person_detected"] == 1,
+            raw, now, tensor is not None and raw["person_detected"] == 1,
             max_gap_seconds=self.verifier.config.max_observation_gap_seconds,
         )
         motion_limits = self.verifier.config.motion_limits()
