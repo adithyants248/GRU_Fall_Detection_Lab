@@ -153,7 +153,10 @@ class PostFallTests(unittest.TestCase):
         verifier = PostFallVerifier()
         moving = still(body_center_movement=80)
         verifier.update(1, 0.9, moving, 0)
-        result = verifier.update(1, 0.9, moving, 2.1)
+        # Keep observations within the configured 0.5s gap limit while
+        # checking that motion lasting beyond the 2s settling budget cancels.
+        for i in range(1, 22):
+            result = verifier.update(1, 0.9, moving, i / 10)
         self.assertEqual(result["state"], "NORMAL")
         self.assertEqual(result["reason"], "transition_did_not_settle")
 
