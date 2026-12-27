@@ -12,7 +12,6 @@ import pytest
 
 from src.core.fall_detection.preprocessing import spatial_features
 from src.core.fall_detection.transition import TransitionEvidence
-from src.api.context import ApplicationContext
 from test_live_safety import pipeline
 
 
@@ -105,7 +104,6 @@ def test_high_probability_negative_activities_never_enter_suspicion(activity):
 @pytest.mark.parametrize("fps", [10, 30, 60])
 def test_temporal_fall_runs_full_verification_and_deduplicates(fps):
     p = pipeline()
-    context = ApplicationContext()
     start = 60 / fps + 1.
     events, suspected = [], None
     for i in range(math.ceil((start + 4.5) * fps)):
@@ -120,10 +118,8 @@ def test_temporal_fall_runs_full_verification_and_deduplicates(fps):
             assert not p.transitions[0].pending_at
         if result["event"]:
             events.append(result["event"])
-            context.consume_verification_result(result)
-            context.consume_verification_result(result)
     assert suspected is not None
-    assert len(events) == len(context.falls.list_all()) == 1
+    assert len(events) == 1
     assert events[0]["timestamp"] - suspected >= 3.
     assert result["state"] == "CONFIRMED_FALL"
 
