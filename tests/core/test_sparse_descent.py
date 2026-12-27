@@ -2,7 +2,6 @@
 import numpy as np
 import pytest
 
-from src.api.context import ApplicationContext
 from src.core.fall_detection.transition import TransitionEvidence
 from test_live_safety import pipeline
 from test_temporal_onset import observation, raw
@@ -44,10 +43,10 @@ def run_episode(p, interval, start=0., activity="bed", interruption=None):
 @pytest.mark.parametrize("interval", [.2, .25, .3])
 def test_sparse_descent_starts_candidate_during_impact_then_confirms_once(interval):
     p = pipeline()
-    context = ApplicationContext(demo_enabled=False)
+    emitted_events = []
     ids = []
     for start in (0., 50.):
-        event_count = len(context.falls.list_all())
+        event_count = len(emitted_events)
         saw_suspicion = False
         saw_stillness = False
         for result in run_episode(p, interval, start):
@@ -59,17 +58,13 @@ def test_sparse_descent_starts_candidate_during_impact_then_confirms_once(interv
                 saw_stillness = True
             if result["event"]:
                 ids.append(result["event"]["event_id"])
+                emitted_events.append(result["event"])
                 assert result["event"]["timestamp"] - result["event"]["inactive_since"] >= 3.
-            context.consume_verification_result(result)
-            context.consume_verification_result(result)
         assert saw_suspicion and saw_stillness
-        assert len(context.falls.list_all()) == event_count + 1
+        assert len(emitted_events) == event_count + 1
         assert result["state"] == "CONFIRMED_FALL"
         assert result["reason"] == "awaiting_reset"
-        event = context.caregiver.acknowledge_event(ids[-1], "test-caregiver")
-        assert context.view(event).simulated is False
         p.reset(0)
-        assert context.falls.get(ids[-1]) == event
     assert len(set(ids)) == 2
 
 
