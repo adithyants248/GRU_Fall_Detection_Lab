@@ -28,7 +28,6 @@ def run_episode(p, interval, start=0., activity="bed", interruption=None):
     for i in range(130):
         fraction = 0 if i < 75 else .5 if i == 75 else 1
         kp, box = observation(fraction, activity)
-        # Image-scale motion must finish before the unchanged quiet gate passes.
         kp, box = kp * 2, tuple(v * 2 for v in box)
         timestamp = start + i * interval
         if interruption == "missing" and i == 80:
@@ -43,34 +42,33 @@ def run_episode(p, interval, start=0., activity="bed", interruption=None):
 
 
 @pytest.mark.parametrize("interval", [.2, .25, .3])
-def test_sparse_descent_quiet_verification_one_event_and_explicit_rearm(interval):
+def test_sparse_descent_starts_candidate_during_impact_then_confirms_once(interval):
     p = pipeline()
     context = ApplicationContext(demo_enabled=False)
     ids = []
     for start in (0., 50.):
-        saw_suspicion = False
         event_count = len(context.falls.list_all())
+        saw_suspicion = False
+        saw_stillness = False
         for result in run_episode(p, interval, start):
             if result["state"] == "FALL_SUSPECTED" and not saw_suspicion:
                 saw_suspicion = True
-                assert result["elapsed_seconds"] == 0
-                assert result["transition_diagnostics"]["quiet"]
+                assert result["candidate_elapsed_seconds"] == 0
+                assert result["transition_diagnostics"]["candidate_allowed"]
+            if result["state"] == "FALL_SUSPECTED" and result["inactive_since"] is not None:
+                saw_stillness = True
             if result["event"]:
-                event = result["event"]
-                assert event["timestamp"] - event["suspected_at"] >= 3.
-                ids.append(event["event_id"])
-            # Delivery and repeated polling must not create duplicates.
+                ids.append(result["event"]["event_id"])
+                assert result["event"]["timestamp"] - result["event"]["inactive_since"] >= 3.
             context.consume_verification_result(result)
             context.consume_verification_result(result)
-        assert saw_suspicion
+        assert saw_suspicion and saw_stillness
         assert len(context.falls.list_all()) == event_count + 1
         assert result["state"] == "CONFIRMED_FALL"
         assert result["reason"] == "awaiting_reset"
-        assert result["event"] is None
         event = context.caregiver.acknowledge_event(ids[-1], "test-caregiver")
         assert context.view(event).simulated is False
-        assert p.verifier._tracks[0].state.value == "CONFIRMED_FALL"
-        p.reset(0)  # Same inference reset invoked by the existing camera rearm.
+        p.reset(0)
         assert context.falls.get(ids[-1]) == event
     assert len(set(ids)) == 2
 
