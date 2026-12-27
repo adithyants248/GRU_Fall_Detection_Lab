@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 from src.core.fall_detection.model_schema import ArtifactPaths
+from src.core.fall_detection.camera import GRUCameraSource
 
 
 def _diagnostic_lines(result):
