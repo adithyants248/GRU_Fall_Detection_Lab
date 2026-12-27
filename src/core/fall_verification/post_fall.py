@@ -18,6 +18,9 @@ class FallState(str, Enum):
 @dataclass(frozen=True)
 class PostFallConfig:
     inactivity_seconds: float = 3.0
+    # Allow the physical fall/descent to finish before starting the stillness
+    # clock. Motion after stillness has begun cancels the candidate immediately.
+    transition_settle_seconds: float = 2.0
     max_observation_gap_seconds: float = 0.5
     body_movement_threshold: float = 15.0
     hip_vertical_velocity_threshold: float = 10.0
@@ -46,6 +49,7 @@ class _Track:
     clock_source: str
     state: FallState = FallState.NORMAL
     suspected_at: float = None
+    inactive_since: float = None
     event_id: str = None
 
 
@@ -53,9 +57,10 @@ class PostFallVerifier:
     """Per-track fall state machine.
 
     A candidate requires a valid GRU probability and causal transition evidence.
-    Movement on the triggering frame is allowed: it is the fall itself. Once
-    suspected, every subsequent observed frame must stay within motion limits
-    for the configured inactivity duration. Missing observations/gaps cancel it.
+    Movement on and shortly after the triggering frame is treated as the ongoing
+    descent/impact, not inactivity. The stillness clock starts on the first quiet
+    observed frame. Movement after that point, or missing observations/gaps,
+    cancels the candidate. Confirmation is latched until explicit reset.
     """
 
     def __init__(self, config=None, *, threshold_path=None, threshold=None):
@@ -109,37 +114,59 @@ class PostFallVerifier:
         elif gap or not observed:
             track.state = FallState.NORMAL
             track.suspected_at = None
+            track.inactive_since = None
             reason = "observation_gap" if gap else "missing_motion"
         elif track.state == FallState.FALL_SUSPECTED:
-            if moving:
+            if moving and track.inactive_since is not None:
                 track.state = FallState.NORMAL
                 track.suspected_at = None
+                track.inactive_since = None
                 reason = "movement_resumed"
-            elif now - track.suspected_at >= self.config.inactivity_seconds:
-                track.state = FallState.CONFIRMED_FALL
-                track.event_id = str(uuid4())
-                event = {
-                    "type": "confirmed_fall", "event_id": track.event_id,
-                    "track_id": track_id, "timestamp": now,
-                    "suspected_at": track.suspected_at,
-                    "fall_probability": fall_probability,
-                }
-                reason = "prolonged_inactivity"
+            elif moving:
+                if now - track.suspected_at > self.config.transition_settle_seconds:
+                    track.state = FallState.NORMAL
+                    track.suspected_at = None
+                    track.inactive_since = None
+                    reason = "transition_did_not_settle"
+                else:
+                    reason = "fall_transition_in_progress"
             else:
-                reason = "observing_inactivity"
+                if track.inactive_since is None:
+                    track.inactive_since = now
+                if now - track.inactive_since >= self.config.inactivity_seconds:
+                    track.state = FallState.CONFIRMED_FALL
+                    track.event_id = str(uuid4())
+                    event = {
+                        "type": "confirmed_fall", "event_id": track.event_id,
+                        "track_id": track_id, "timestamp": now,
+                        "suspected_at": track.suspected_at,
+                        "inactive_since": track.inactive_since,
+                        "fall_probability": fall_probability,
+                    }
+                    reason = "prolonged_inactivity"
+                else:
+                    reason = "observing_inactivity"
         elif fall_probability is None:
             reason = "prediction_unavailable"
         elif fall_probability >= self.threshold and candidate_allowed:
             track.state = FallState.FALL_SUSPECTED
             track.suspected_at = now
+            track.inactive_since = None if moving else now
             reason = "probability_threshold"
         elif fall_probability >= self.threshold:
             reason = "waiting_for_transition"
 
+        stillness_elapsed = (
+            0.0 if track.inactive_since is None else now - track.inactive_since
+        )
         return {
             "track_id": track_id, "state": track.state.value,
             "fall_probability": fall_probability, "fall_threshold": self.threshold,
-            "elapsed_seconds": 0.0 if track.suspected_at is None else now - track.suspected_at,
+            "elapsed_seconds": stillness_elapsed,
+            "candidate_elapsed_seconds": (
+                0.0 if track.suspected_at is None else now - track.suspected_at
+            ),
+            "inactive_since": track.inactive_since,
             "fall_confirmed": track.state == FallState.CONFIRMED_FALL,
             "reason": reason, "event": event, "event_id": track.event_id,
         }
