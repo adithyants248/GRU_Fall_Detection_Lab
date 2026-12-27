@@ -1,4 +1,4 @@
-"""Load saved GRU once and route probabilities plus RAW motion to verification."""
+"""Load saved GRU once and route probabilities plus raw motion to verification."""
 import math
 import os
 import time
@@ -12,7 +12,6 @@ from src.core.fall_verification.post_fall import PostFallVerifier
 
 
 class _SingleBatchGRU:
-    """Avoid Keras' dataset/callback prediction loop for a single live window."""
     def __init__(self, model):
         self.model = model
         self.input_shape, self.output_shape = model.input_shape, model.output_shape
@@ -22,16 +21,12 @@ class _SingleBatchGRU:
 
 
 def load_gru(path):
-    # Reuse the installed PyTorch CPU/CUDA runtime instead of requiring TensorFlow.
-    # An explicitly selected Keras backend remains respected.
     os.environ.setdefault("KERAS_BACKEND", "torch")
     import keras
     model = keras.models.load_model(path, compile=False)
     if tuple(model.input_shape) != (None, 60, 20) or tuple(model.output_shape) != (None, 1):
         raise ValueError("GRU must accept (None,60,20) and return (None,1).")
     predictor = _SingleBatchGRU(model)
-    # Initialize the backend's lazy prediction path before timed camera frames.
-    # Discard this output: it is NOT an observation, buffer row, or fall score.
     predictor.predict(np.zeros((1, 60, 20), dtype=np.float32))
     return predictor
 
@@ -39,13 +34,15 @@ def load_gru(path):
 class GRUInference:
     def __init__(self, paths=None, *, model_loader=load_gru, verifier=None):
         self.paths = paths or ArtifactPaths()
-        if float(self.paths.threshold.read_text().strip()) != FALL_THRESHOLD:
-            raise ValueError("Saved threshold must be 0.30.")
+        configured_threshold = float(self.paths.threshold.read_text().strip())
+        if not math.isfinite(configured_threshold) or not 0 < configured_threshold < 1:
+            raise ValueError("Saved fall threshold must be between zero and one.")
+        self.threshold = configured_threshold
         self.preprocessor = ModelPreprocessor(self.paths)
         self.model = model_loader(self.paths.model)
         if tuple(self.model.input_shape) != (None, 60, 20) or tuple(self.model.output_shape) != (None, 1):
             raise ValueError("GRU must accept (None,60,20) and return (None,1).")
-        self.verifier = verifier or PostFallVerifier(threshold_path=self.paths.threshold)
+        self.verifier = verifier or PostFallVerifier(threshold=self.threshold)
         self.buffers = {}
         self.last_observed = {}
         self.last_seen = {}
@@ -73,61 +70,78 @@ class GRUInference:
             resets.update(last_reason="observation_gap", discarded_rows=len(buffer.rows),
                           interval_seconds=now - previous)
             resets["observation_gap"] += 1
-            buffer.reset()  # do not fabricate 60 consecutive frames across an unobserved gap
+            buffer.reset()
             transition.reset()
             transition_reset_reason = "observation_gap"
-        # First-person mode cannot establish identity across disappearance.
-        # A rejected pose is NOT evidence of disappearance. Preserve the existing
-        # causal missing-row policy for model input; raw missing motion still
-        # clears onset and cancels suspicion. Actual disappearance still requires
-        # fresh identity history, even if rejected poses follow before recovery.
         if keypoints is not None and len(keypoints) and track_id in self.absent_tracks:
             resets.update(last_reason="reacquisition", discarded_rows=len(buffer.rows),
                           interval_seconds=None if previous is None else now - previous)
             resets["reacquisition"] += 1
             buffer.reset()
             transition.reset()
-            transition_reset_reason = "reacquisition"
             self.absent_tracks.discard(track_id)
-        raw, tensor = buffer.append(keypoints, bbox, confidence)
+
+        # A weak/clipped pose is not fed into the trained GRU tensor, but is not
+        # treated as proof that the person disappeared. The raw verified pose path
+        # remains fail-closed: no motion means no inactivity timer.
+        if pose_rejected:
+            raw, tensor = buffer.append()
+        else:
+            raw, tensor = buffer.append(keypoints, bbox, confidence)
+
         self.last_observed[track_id], self.clocks[track_id] = now, source
         if raw["person_detected"] == 1:
             self.last_seen[track_id] = now
-        else:
+        elif not pose_rejected:
             self.last_seen.setdefault(track_id, now)
-            if not pose_rejected:
-                self.absent_tracks.add(track_id)
+            self.absent_tracks.add(track_id)
+
         probability = None
         inference_seconds = None
         if tensor is not None and raw["person_detected"] == 1:
             prediction_started = time.monotonic()
             probability = float(np.asarray(self.model.predict(tensor, verbose=0)).reshape(-1)[0])
             inference_seconds = time.monotonic() - prediction_started
-        # Transition evidence uses valid raw pose observations and must not wait
-        # for the GRU's 60-frame model window. The GRU prediction remains gated
-        # by tensor availability above; verification still requires probability.
-        supported = transition.update(raw, now, raw["person_detected"] == 1,
-                                      max_gap_seconds=self.verifier.config.max_observation_gap_seconds)
-        limits = self.verifier.config.motion_limits()
-        quiet = all(np.isfinite(raw[name]) and abs(raw[name]) <= limit for name, limit in limits.items())
-        decision = self.verifier.update(track_id, probability, raw, timestamp=now,
-                                        candidate_allowed=supported and quiet)
+            if not math.isfinite(probability) or not 0 <= probability <= 1:
+                raise ValueError("GRU returned a non-finite or out-of-range probability.")
+
+        supported = transition.update(
+            raw, now, raw["person_detected"] == 1,
+            max_gap_seconds=self.verifier.config.max_observation_gap_seconds,
+        )
+        motion_limits = self.verifier.config.motion_limits()
+        quiet = all(
+            np.isfinite(raw[name]) and abs(raw[name]) <= limit
+            for name, limit in motion_limits.items()
+        )
+
+        # Start the timer when temporal/geometry evidence is present even if the
+        # triggering frame still contains fall motion. The verifier itself checks
+        # movement before counting any post-fall inactivity.
+        decision = self.verifier.update(
+            track_id, probability, raw, timestamp=now,
+            candidate_allowed=supported,
+        )
         transition.diagnostics["quiet"] = bool(quiet)
         transition.diagnostics["reset_before_update"] = transition_reset_reason
-        # Retain reset causes across polls; reset_before_update is only one frame.
         transition.diagnostics["buffer_resets"] = resets.copy()
-        transition.diagnostics["candidate_allowed"] = bool(supported and quiet)
+        transition.diagnostics["candidate_allowed"] = bool(supported)
         transition.diagnostics["evidence_cleared_after_decision"] = (
             decision["state"] if decision["state"] != "NORMAL" else
-            "movement_resumed" if decision["reason"] == "movement_resumed" else None)
+            "movement_resumed" if decision["reason"] == "movement_resumed" else None
+        )
         if decision["state"] != "NORMAL" or decision["reason"] == "movement_resumed":
-            transition.reset()  # consume onset; recovery cannot reuse the same fall
-        return {**decision, "features": raw, "buffer_frames": len(buffer.rows),
-                "warmup": tensor is None, "temporal_ready": tensor is not None,
-                "observation_interval_seconds": None if previous is None else now - previous,
-                "inference_seconds": inference_seconds,
-                "transition_supported": supported, "transition_diagnostics": transition.diagnostics,
-                "person_detected": int(raw["person_detected"])}
+            transition.reset()
+
+        return {
+            **decision, "features": raw, "buffer_frames": len(buffer.rows),
+            "warmup": tensor is None, "temporal_ready": tensor is not None,
+            "observation_interval_seconds": None if previous is None else now - previous,
+            "inference_seconds": inference_seconds,
+            "transition_supported": supported,
+            "transition_diagnostics": transition.diagnostics,
+            "person_detected": int(raw["person_detected"]),
+        }
 
     def reset(self, track_id):
         self.buffers.pop(track_id, None)
@@ -140,11 +154,11 @@ class GRUInference:
         self.verifier.reset(track_id)
 
     def expire_absent(self, visible_ids, timestamp, stale_seconds=10.0):
-        """Forget long-absent nonconfirmed tracks; retain unhandled emergencies."""
-        stale = [track for track, last in self.last_seen.items()
-                 if track not in visible_ids and timestamp - last > stale_seconds]
+        stale = [
+            track for track, last in self.last_seen.items()
+            if track not in visible_ids and timestamp - last > stale_seconds
+        ]
         for track in stale:
-            # Keep the verifier's latched event; release only temporal/model history.
             self.buffers.pop(track, None)
             self.last_observed.pop(track, None)
             self.last_seen.pop(track, None)
