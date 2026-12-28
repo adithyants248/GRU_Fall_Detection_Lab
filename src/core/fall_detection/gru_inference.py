@@ -2,6 +2,7 @@
 import math
 import os
 import time
+from uuid import uuid4
 
 import numpy as np
 
@@ -42,7 +43,10 @@ class GRUInference:
         self.model = model_loader(self.paths.model)
         if tuple(self.model.input_shape) != (None, 60, 20) or tuple(self.model.output_shape) != (None, 1):
             raise ValueError("GRU must accept (None,60,20) and return (None,1).")
+        # The verifier is retained only for compatibility with existing callers.
+        # Immediate mode confirms directly from the GRU threshold.
         self.verifier = verifier or PostFallVerifier(threshold=self.threshold)
+        self.confirmed_tracks = set()
         self.buffers = {}
         self.last_observed = {}
         self.last_seen = {}
@@ -118,13 +122,41 @@ class GRUInference:
             for name, limit in motion_limits.items()
         )
 
-        # Start the timer when temporal/geometry evidence is present even if the
-        # triggering frame still contains fall motion. The verifier itself checks
-        # movement before counting any post-fall inactivity.
-        decision = self.verifier.update(
-            track_id, probability, raw, timestamp=now,
-            candidate_allowed=supported,
-        )
+        # IMMEDIATE-CONFIRM MODE:
+        # No transition gate, suspected state, settling period, or inactivity timer.
+        # As soon as a valid GRU prediction reaches the configured threshold,
+        # report CONFIRMED_FALL. The state stays confirmed until reset().
+        event = None
+        if track_id not in self.confirmed_tracks and probability is not None and probability >= self.threshold:
+            self.confirmed_tracks.add(track_id)
+            event_id = str(uuid4())
+            event = {
+                "type": "confirmed_fall",
+                "event_id": event_id,
+                "track_id": track_id,
+                "timestamp": now,
+                "fall_probability": probability,
+            }
+        else:
+            event_id = None
+
+        confirmed = track_id in self.confirmed_tracks
+        decision = {
+            "track_id": track_id,
+            "state": "CONFIRMED_FALL" if confirmed else "NORMAL",
+            "fall_probability": probability,
+            "fall_threshold": self.threshold,
+            "elapsed_seconds": 0.0,
+            "candidate_elapsed_seconds": 0.0,
+            "inactive_since": None,
+            "fall_confirmed": confirmed,
+            "reason": "probability_threshold" if event is not None else (
+                "awaiting_reset" if confirmed else
+                "prediction_unavailable" if probability is None else "normal"
+            ),
+            "event": event,
+            "event_id": event["event_id"] if event is not None else None,
+        }
         transition.diagnostics["quiet"] = bool(quiet)
         transition.diagnostics["reset_before_update"] = transition_reset_reason
         transition.diagnostics["buffer_resets"] = resets.copy()
@@ -155,6 +187,7 @@ class GRUInference:
         self.absent_tracks.discard(track_id)
         self.buffer_resets.pop(track_id, None)
         self.verifier.reset(track_id)
+        self.confirmed_tracks.discard(track_id)
 
     def expire_absent(self, visible_ids, timestamp, stale_seconds=10.0):
         stale = [
@@ -169,8 +202,7 @@ class GRUInference:
             self.transitions.pop(track, None)
             self.absent_tracks.discard(track)
             self.buffer_resets.pop(track, None)
-            state = self.verifier._tracks.get(track)
-            if state is not None and state.state.value != "CONFIRMED_FALL":
-                self.verifier.reset(track)
+            self.verifier.reset(track)
+            self.confirmed_tracks.discard(track)
         self.verifier.cleanup_stale_tracks(timestamp=timestamp, stale_seconds=stale_seconds)
         return stale
